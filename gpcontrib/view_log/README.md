@@ -1,11 +1,13 @@
 # view_log
 
-The extension logs all references to database views in Greenplum queries.
+The extension logs references to ordinary views during Greenplum query analysis in the session that loads it.
 
 ## Limitations
 - **Master Only**: Logs are written only on the Coordinator/Master node.
-- **Presence-based**: A view is logged if it appears in the query's Range Table (`RTE_RELATION`) during the planning phase. This means the view is logged even if the optimizer later removes it via partition pruning or constant folding, provided it was initially part of the logical plan.
-- **No Execution Guarantee**: Logging occurs at the `planner` hook stage. It confirms the view was referenced, not necessarily that data was fetched from its underlying tables.
+- **Presence-based**: A view is logged if it appears in the query's Range Table (`RTE_RELATION`) during parse analysis. This means the view is logged even if the optimizer later removes it via partition pruning or constant folding, provided it was initially part of the logical plan.
+- **No Execution Guarantee**: Logging occurs in `post_parse_analyze_hook`. It confirms the view was referenced, not necessarily that data was fetched from its underlying tables.
+
+The journal at `pg_log/view.log` is tab-separated. Backslashes, tabs, and line breaks in names are escaped.
 
 ## Installation
 

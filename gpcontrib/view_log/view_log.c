@@ -1,14 +1,18 @@
 #include "postgres.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "access/htup_details.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_namespace.h"
 #include "cdb/cdbvars.h"
+#include "lib/stringinfo.h"
 #include "libpq/libpq-be.h"
 #include "nodes/nodeFuncs.h"
 #include "parser/analyze.h"
+#include "storage/fd.h"
+#include "tcop/utility.h"
 #include "utils/syscache.h"
 
 PG_MODULE_MAGIC;
@@ -56,6 +60,32 @@ write_to_log(const char* str)
     }
 
     CloseTransientFile(f);
+}
+
+static void
+append_log_field(StringInfo line, const char *value)
+{
+    for (; *value; value++)
+    {
+        switch (*value)
+        {
+            case '\\':
+                appendStringInfoString(line, "\\\\");
+                break;
+            case '\t':
+                appendStringInfoString(line, "\\t");
+                break;
+            case '\n':
+                appendStringInfoString(line, "\\n");
+                break;
+            case '\r':
+                appendStringInfoString(line, "\\r");
+                break;
+            default:
+                appendStringInfoChar(line, *value);
+                break;
+        }
+    }
 }
 
 static bool
@@ -106,29 +136,28 @@ log_views_from_rtable(Query *query)
                  *
                  *   YYYY-MM-DD HH:MM:SS.ffffff TZ \t user \t con<session_id> \t schema.viewname \n
                  *
-                 * The TAB separator avoids conflicts with view names that contain commas.
+                 * Backslashes, tabs, and line breaks in names are escaped.
                  */
-                char        buf[256];
-                struct timeval  tv;
+                StringInfoData line;
+                struct timeval tv;
                 pg_time_t   stamp_time;
-                size_t      len;
+                struct pg_tm *local_time;
+                char        date[32];
+                char        zone[64];
                 HeapTuple   nspTuple;
                 char        nspNameBuf[NAMEDATALEN];
                 const char *nspName;
 
                 gettimeofday(&tv, NULL);
                 stamp_time = (pg_time_t) tv.tv_sec;
-                pg_strftime(buf, sizeof(buf),
-                        "%Y-%m-%d %H:%M:%S        %Z\t",
-                        pg_localtime(&stamp_time, log_timezone));
+                local_time = pg_localtime(&stamp_time, log_timezone);
+                pg_strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", local_time);
+                pg_strftime(zone, sizeof(zone), "%Z", local_time);
 
-                sprintf(buf + 19, ".%06d", (int) (tv.tv_usec));
-                buf[19 + 1 + 6] = ' ';
-
-                strlcat(buf, MyProcPort->user_name, sizeof(buf));
-
-                len = strlen(buf);
-                snprintf(buf + len, sizeof(buf) - len, "\tcon%d\t", gp_session_id);
+                initStringInfo(&line);
+                appendStringInfo(&line, "%s.%06d %s\t", date, (int) tv.tv_usec, zone);
+                append_log_field(&line, MyProcPort->user_name);
+                appendStringInfo(&line, "\tcon%d\t", gp_session_id);
 
                 nspTuple = SearchSysCache1(NAMESPACEOID,
                         ObjectIdGetDatum(classtuple->relnamespace));
@@ -143,24 +172,30 @@ log_views_from_rtable(Query *query)
                 else
                     nspName = "unknown";
 
-                strlcat(buf, nspName, sizeof(buf));
-                strlcat(buf, ".", sizeof(buf));
-                strlcat(buf, NameStr(classtuple->relname), sizeof(buf));
-                strlcat(buf, "\n", sizeof(buf));
+                append_log_field(&line, nspName);
+                appendStringInfoChar(&line, '.');
+                append_log_field(&line, NameStr(classtuple->relname));
+                appendStringInfoChar(&line, '\n');
 
-                write_to_log(buf);
+                write_to_log(line.data);
+                pfree(line.data);
             }
             ReleaseSysCache(tp);
             continue;
         }
 
+        if (rte->rtekind == RTE_TABLEFUNCTION)
+            find_sublink_walker((Node *) rte->subquery, NULL);
+
         if (rte->rtekind == RTE_FUNCTION || rte->rtekind == RTE_TABLEFUNCTION)
-            find_sublink_walker((Node *) rte->funcexpr, NULL);
+            find_sublink_walker((Node *) rte->functions, NULL);
         else if (rte->rtekind == RTE_VALUES)
             find_sublink_walker((Node *) rte->values_lists, NULL);
     }
 
     find_sublink_walker((Node *) query->targetList, NULL);
+    find_sublink_walker((Node *) query->returningList, NULL);
+    find_sublink_walker((Node *) query->windowClause, NULL);
     if (query->jointree)
         find_sublink_walker((Node *) query->jointree, NULL);
     find_sublink_walker((Node *) query->havingQual, NULL);
@@ -178,7 +213,11 @@ log_views_from_rtable(Query *query)
 static void
 view_log_post_parse_analyze_hook(ParseState *pstate, Query *query)
 {
-    log_views_from_rtable(query);
+    Query *contained_query = query->utilityStmt
+        ? UtilityContainsQuery(query->utilityStmt)
+        : NULL;
+
+    log_views_from_rtable(contained_query ? contained_query : query);
 
     if (next_post_parse_analyze_hook)
         (*next_post_parse_analyze_hook)(pstate, query);

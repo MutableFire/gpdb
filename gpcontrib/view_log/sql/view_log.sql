@@ -65,11 +65,11 @@ SELECT now() AS before_query \gset
 SELECT * FROM (SELECT * FROM my_view) AS sub;
 SELECT * FROM show_view_log_simple(:'before_query');
 
--- Test 7: Query with a function in FROM
+-- Test 7: View in a function argument in FROM
 SELECT pg_file_unlink('pg_log/view.log');
 SELECT now() AS before_query \gset
-SELECT * FROM base_table, generate_series(1,1) AS g;
-SELECT count(*) = 0 AS no_views_logged FROM show_view_log_simple(:'before_query');
+SELECT g FROM generate_series(1, (SELECT min(id) FROM my_view)) AS g;
+SELECT * FROM show_view_log_simple(:'before_query');
 
 -- Test 8: Query with no views (plain table)
 SELECT pg_file_unlink('pg_log/view.log');
@@ -103,13 +103,27 @@ SELECT now() AS before_query \gset
 SELECT (SELECT max(id) FROM my_view) IN (SELECT 1);
 SELECT * FROM show_view_log_simple(:'before_query');
 
--- Test 13: View name with comma (covers TSV separator)
-CREATE VIEW "comma,view" AS SELECT * FROM base_table;
+-- Test 13: View name with a comma and a tab
+CREATE VIEW U&"comma,\0009view" AS SELECT * FROM base_table;
 SELECT pg_file_unlink('pg_log/view.log');
 SELECT now() AS before_query \gset
-SELECT * FROM "comma,view";
+SELECT * FROM U&"comma,\0009view";
 SELECT * FROM show_view_log_simple(:'before_query');
-DROP VIEW "comma,view";
+DROP VIEW U&"comma,\0009view";
+
+-- Test 14: View in a RETURNING expression
+SELECT pg_file_unlink('pg_log/view.log');
+SELECT now() AS before_query \gset
+UPDATE base_table SET val = val WHERE id = 1
+RETURNING (SELECT min(id) FROM my_view) AS min_id;
+SELECT * FROM show_view_log_simple(:'before_query');
+
+-- Test 15: View in CREATE TABLE AS
+SELECT pg_file_unlink('pg_log/view.log');
+SELECT now() AS before_query \gset
+CREATE TEMP TABLE copied_view AS SELECT * FROM my_view DISTRIBUTED RANDOMLY;
+SELECT * FROM show_view_log_simple(:'before_query');
+DROP TABLE copied_view;
 
 -- Cleanup
 DROP VIEW my_view;
