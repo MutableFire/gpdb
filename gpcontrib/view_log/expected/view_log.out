@@ -345,3 +345,4 @@ SELECT pg_file_unlink('pg_log/view.log');
 ----------------
  t
 (1 row)
+
